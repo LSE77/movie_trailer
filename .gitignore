@@ -1,0 +1,31 @@
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Generated models and results
+trained_models/
+optimized_results/
+experiment_results/
+final_results/
+integrated_results/
+results/
+robust_log_results/
+elastic_net_results/
+mlp_results/
+random_forest_results/
+uploads/
+
+# Archives
+*.zip
+
+# Editor
+.vscode/
