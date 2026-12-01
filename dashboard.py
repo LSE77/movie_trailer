@@ -1,21 +1,36 @@
 
 """
-Trailer Lab Streamlit Dashboard
+Trailer Lab
+영화 예고편 MP4 분석 및 MPI 흥행 평가 대시보드
 
-기능:
-1. 학습 엑셀 8개 로딩
-2. 실시간 로지스틱 회귀 분석 과정
-3. 전체 모델 정확도 점수 비교
-4. 영화별 MPI 점수
-5. 오분류 영화 및 최적 설정 확인
-6. 저장 모델을 이용한 신규 영화 예측
+메뉴 구성
+1. 프로젝트 개요
+2. 분석 파이프라인
+3. 데이터 관리
+4. 모델 결과표
+5. 종합 결과 해석
+6. 신규 영화 시연
+7. MPI 흥행 평가
+
+필요 파일
+- dashboard.py
+- logistic_analysis.py
+- optimize_models.py
+- trailer_analyzer.py
+- master_train_01~08.xlsx
 """
 
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from io import BytesIO
+from html import escape
+import json
 
 import numpy as np
 import pandas as pd
 import streamlit as st
+
+from streamlit.components.v1 import html as render_html
 
 from logistic_analysis import load_experiments
 
@@ -23,254 +38,583 @@ from optimize_models import (
     OUT,
     MODEL_DIR,
     SEARCH_COMBINATIONS,
-    run_optimization,
-    load_trained_model
+    evaluate_experiment,
+    save_trained_model,
+    load_trained_model,
 )
+
+from trailer_analyzer import analyze_trailer
 
 
 # ============================================================
-# 1. Streamlit 웹 설정
+# 1. Streamlit 기본 설정
 # ============================================================
 
 st.set_page_config(
-    page_title="Trailer Lab",
+    page_title="Trailer Lab | MPI 흥행 평가",
     page_icon="🎬",
-    layout="wide"
+    layout="wide",
 )
 
 st.markdown(
     """
-    <style>
+<style>
+.stApp {
+    background: #15171d;
+    color: #edf2fc;
+}
 
-    .stApp {
-        background-color: #17191f;
-        color: #f0f2f7;
-    }
+[data-testid="stSidebar"] {
+    background: #20242e;
+    border-right: 1px solid #313846;
+}
 
-    [data-testid="stSidebar"] {
-        background-color: #222630;
-    }
+.block-container {
+    max-width: 1450px;
+    padding-top: 1.5rem;
+    padding-bottom: 3rem;
+}
 
-    [data-testid="stMetric"] {
-        background-color: #252a34;
-        border: 1px solid #394150;
-        border-radius: 12px;
-        padding: 12px;
-    }
+[data-testid="stMetric"] {
+    background: #20242e;
+    border: 1px solid #343d4d;
+    padding: 14px;
+    border-radius: 12px;
+}
 
-    .block-container {
-        max-width: 1500px;
-        padding-top: 1.5rem;
-    }
+.t-title {
+    font-size: 2.1rem;
+    font-weight: 800;
+    letter-spacing: -.04em;
+    color: #f5f7ff;
+}
 
-    </style>
-    """,
-    unsafe_allow_html=True
+.t-sub {
+    color: #a8b3c7;
+    font-size: .9rem;
+    margin-bottom: 14px;
+}
+
+.t-card {
+    border: 1px solid #353d4b;
+    border-radius: 13px;
+    background: #1e222a;
+    padding: 16px;
+    margin-bottom: 12px;
+}
+
+.t-card h3 {
+    margin: 0 0 12px;
+    font-size: 1.05rem;
+    color: #f1f5ff;
+    font-weight: 750;
+}
+
+.t-tag {
+    float: right;
+    color: #a9bdff;
+    font-size: .76rem;
+}
+
+.t-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid #333b48;
+    font-size: .84rem;
+}
+
+.t-row span:first-child {
+    color: #b5c1d6;
+}
+
+.t-row span:last-child {
+    font-weight: 650;
+    text-align: right;
+    color: #f1f5ff;
+}
+
+.t-muted {
+    font-size: .8rem;
+    color: #9aa8c0;
+}
+
+.t-section {
+    font-size: 1.12rem;
+    font-weight: 800;
+    margin: 18px 0 10px;
+}
+
+.t-result {
+    padding: 14px;
+    border: 1px solid #353d4b;
+    border-radius: 12px;
+    background: #20242e;
+    margin-bottom: 12px;
+}
+</style>
+""",
+    unsafe_allow_html=True,
 )
 
 
 # ============================================================
-# 2. 모델 이름
+# 2. 모델 설정
 # ============================================================
 
 LABELS = {
     "baseline": "기존 L2 모델",
     "l1": "L1 정규화 모델",
-    "optimized": "최적화 모델"
+    "optimized": "최적화 모델",
 }
 
-METHODS = list(LABELS)
+AREA = {
+    "WHO": (
+        "배우 및 감독",
+        [
+            (
+                "collab_bep_profit_estimate_eok",
+                "배우·감독 협업 BEP 추정 성과",
+                "억 원",
+            ),
+            (
+                "director_mean_past_gross_eok",
+                "감독 과거 평균 매출",
+                "억 원",
+            ),
+            (
+                "top3_actor_past_gross_eok",
+                "주연 3인 과거 매출",
+                "억 원",
+            ),
+            (
+                "actor_tenure_mean",
+                "배우 평균 경력",
+                "년",
+            ),
+            (
+                "actor_director_collab_mean",
+                "배우·감독 평균 협업",
+                "회",
+            ),
+            (
+                "actor_action_count_sum",
+                "주연 액션 출연 합계",
+                "회",
+            ),
+            (
+                "actor_romance_count_sum",
+                "주연 로맨스 출연 합계",
+                "회",
+            ),
+        ],
+    ),
+
+    "WHEN": (
+        "개봉 시점 및 시장",
+        [
+            (
+                "winter_release",
+                "겨울 개봉",
+                "bool",
+            ),
+            (
+                "prior_genre_bep_achievement_ratio",
+                "전년도 동일 장르 BEP 달성 비율",
+                "ratio",
+            ),
+        ],
+    ),
+
+    "WHAT": (
+        "예고편 영상",
+        [
+            (
+                "cuts_per_minute",
+                "분당 컷 전환",
+                "회/분",
+            ),
+            (
+                "dark_frame_ratio_pct",
+                "어두운 프레임 비율",
+                "%",
+            ),
+            (
+                "mean_text_area_ratio_pct",
+                "평균 텍스트 면적 비율",
+                "%",
+            ),
+        ],
+    ),
+
+    "ONLINE": (
+        "온라인 반응",
+        [
+            (
+                "comment_positive_ratio",
+                "긍정 댓글 비율",
+                "ratio",
+            ),
+            (
+                "comment_negative_ratio",
+                "부정 댓글 비율",
+                "ratio",
+            ),
+            (
+                "search_trend_change",
+                "검색 관심도 변화",
+                "",
+            ),
+            (
+                "search_peak_day",
+                "검색 관심도 최고점",
+                "일",
+            ),
+        ],
+    ),
+}
+
+VIDEO_FEATURES = [
+    "cuts_per_minute",
+    "dark_frame_ratio_pct",
+    "mean_text_area_ratio_pct",
+]
+
+FEATURE_NAMES = {
+    feature: label
+    for _, (_, items) in AREA.items()
+    for feature, label, _ in items
+}
 
 
 # ============================================================
-# 3. 결과 CSV 읽기
+# 3. 공통 UI 함수
 # ============================================================
 
-@st.cache_data(show_spinner=False)
-def read_csv_cached(path, modified_time):
-
-    return pd.read_csv(
-        path,
-        encoding="utf-8-sig"
+def safe_html(value):
+    return escape(
+        str(value),
+        quote=True,
     )
 
 
-def get_result(filename):
+def format_value(value, unit=""):
 
-    path = OUT / filename
+    if pd.isna(value):
+        return "—"
 
-    if not path.exists():
-        return None
+    if unit == "bool":
+        return (
+            "예"
+            if float(value) >= 0.5
+            else "아니오"
+        )
 
-    return read_csv_cached(
-        str(path),
-        path.stat().st_mtime_ns
+    if unit == "ratio":
+        return f"{float(value) * 100:.1f}%"
+
+    if isinstance(
+        value,
+        (int, float, np.number),
+    ):
+        return f"{float(value):,.2f}{unit}"
+
+    return str(value)
+
+
+def render_row(label, value):
+
+    return (
+        '<div class="t-row">'
+        f"<span>{safe_html(label)}</span>"
+        f"<span>{safe_html(value)}</span>"
+        "</div>"
+    )
+
+
+def render_card(title, content, tag=""):
+
+    st.markdown(
+        (
+            '<div class="t-card">'
+            f"<h3>{safe_html(title)}"
+            f'<span class="t-tag">'
+            f"{safe_html(tag)}"
+            "</span></h3>"
+            f"{content}"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def render_header(title, subtitle=""):
+
+    st.markdown(
+        (
+            f'<div class="t-title">'
+            f"{safe_html(title)}</div>"
+            f'<div class="t-sub">'
+            f"{safe_html(subtitle)}</div>"
+        ),
+        unsafe_allow_html=True,
     )
 
 
 # ============================================================
-# 4. CSV 다운로드
+# 4. MPI 반원형 게이지
 # ============================================================
 
-def download_csv(df, filename, key):
+def gauge(score):
 
-    st.download_button(
-        "📥 CSV 다운로드",
-        data=df.to_csv(
-            index=False,
-            na_rep="null"
-        ).encode("utf-8-sig"),
-        file_name=filename,
-        mime="text/csv",
-        key=key
+    score = float(
+        np.clip(
+            score,
+            0,
+            100,
+        )
     )
 
+    length = 251.3 * score / 100
+
+    # SVG는 st.markdown으로 출력하지 않고
+    # 별도의 HTML 컴포넌트에서 렌더링한다.
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+
+<style>
+html, body {{
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+}}
+
+.gauge-container {{
+    width: 100%;
+    height: 195px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}}
+
+svg {{
+    width: 100%;
+    max-width: 340px;
+    height: 190px;
+    display: block;
+}}
+</style>
+
+</head>
+<body>
+
+<div class="gauge-container">
+<svg viewBox="0 0 320 190">
+
+    <path
+        d="M35 150 A125 125 0 0 1 285 150"
+        stroke="#384252"
+        fill="none"
+        stroke-width="17"
+    />
+
+    <path
+        d="M35 150 A125 125 0 0 1 285 150"
+        stroke="#95b0ff"
+        fill="none"
+        stroke-width="17"
+        stroke-linecap="round"
+        stroke-dasharray="{length:.2f} 400"
+    />
+
+    <text
+        x="160"
+        y="112"
+        text-anchor="middle"
+        fill="#f5f7ff"
+        font-size="47"
+        font-weight="750"
+    >{score:.1f}</text>
+
+    <text
+        x="160"
+        y="140"
+        text-anchor="middle"
+        fill="#b2bfd7"
+        font-size="13"
+    >MPI 점수</text>
+
+    <text
+        x="30"
+        y="180"
+        fill="#9dabbd"
+        font-size="12"
+    >0</text>
+
+    <text
+        x="283"
+        y="180"
+        fill="#9dabbd"
+        font-size="12"
+    >100</text>
+
+</svg>
+</div>
+
+</body>
+</html>
+"""
+
 
 # ============================================================
-# 5. 신규 영화 파일 읽기
+# 5. 업로드 파일 읽기
 # ============================================================
 
-def read_uploaded_file(uploaded):
+def read_table(file):
 
-    content = uploaded.getvalue()
+    data = file.getvalue()
 
-    if uploaded.name.lower().endswith(".csv"):
+    if file.name.lower().endswith(".csv"):
 
         try:
-
             return pd.read_csv(
-                BytesIO(content),
+                BytesIO(data),
                 encoding="utf-8-sig",
-                na_values=[
-                    "null",
-                    "NULL",
-                    ""
-                ]
+                na_values=["null", "NULL", ""],
+                dtype={
+                    "movie_code": "string",
+                },
             )
 
-        except UnicodeError:
+        except UnicodeDecodeError:
 
             return pd.read_csv(
-                BytesIO(content),
+                BytesIO(data),
                 encoding="cp949",
-                na_values=[
-                    "null",
-                    "NULL",
-                    ""
-                ]
+                na_values=["null", "NULL", ""],
+                dtype={
+                    "movie_code": "string",
+                },
             )
 
-    book = pd.ExcelFile(
-        BytesIO(content)
+    excel = pd.ExcelFile(
+        BytesIO(data)
     )
 
     sheet = (
         "학습데이터"
-        if "학습데이터" in book.sheet_names
-        else book.sheet_names[0]
+        if "학습데이터" in excel.sheet_names
+        else excel.sheet_names[0]
     )
 
     return pd.read_excel(
-        book,
+        excel,
         sheet_name=sheet,
-        na_values=[
-            "null",
-            "NULL",
-            ""
-        ]
+        na_values=["null", "NULL", ""],
+        dtype={
+            "movie_code": "string",
+        },
     )
 
 
-# ============================================================
-# 6. 신규 영화 특징값 검증
-# ============================================================
+def prepare_table(raw, exp):
 
-def prepare_new_data(df, exp):
-
-    data = df.copy()
-
-    data.columns = (
-        data.columns
-        .astype(str)
-        .str.strip()
+    df = (
+        raw.dropna(how="all")
+        .reset_index(drop=True)
+        .copy()
     )
 
-    if data.columns.duplicated().any():
+    df.columns = (
+        df.columns.astype(str).str.strip()
+    )
+
+    if df.empty or "movie_title" not in df:
         raise ValueError(
-            "중복된 열 이름이 있습니다."
+            "movie_title 컬럼이 필요합니다."
         )
 
-    if "movie_title" not in data.columns:
+    if df.columns.duplicated().any():
         raise ValueError(
-            "movie_title 열이 필요합니다."
+            "중복된 컬럼이 있습니다."
         )
 
-    if len(data) < 1:
+    missing = [
+        feature
+        for feature in exp["features"]
+        if feature not in df.columns
+    ]
+
+    if missing:
         raise ValueError(
-            "최소 1편 이상의 영화가 필요합니다."
+            "필요한 특징 컬럼이 없습니다: "
+            + ", ".join(missing)
         )
 
-    names = (
-        data["movie_title"]
-        .fillna("")
-        .astype(str)
+    titles = (
+        df["movie_title"]
+        .astype("string")
         .str.strip()
     )
 
     if (
-        (names == "").any()
-        or names.duplicated().any()
+        titles.isna().any()
+        or titles.eq("").any()
+        or titles.duplicated().any()
     ):
         raise ValueError(
-            "영화 제목이 비어 있거나 중복되었습니다."
+            "영화 제목이 비었거나 중복됩니다."
         )
 
-    training_titles = set(
+    known = set(
         exp["df"]["movie_title"]
         .astype(str)
         .str.strip()
     )
 
-    if set(names) & training_titles:
+    overlap = (
+        set(titles.astype(str))
+        & known
+    )
+
+    if overlap:
         raise ValueError(
-            "기존 학습 영화와 중복된 영화가 있습니다."
+            "학습에 포함된 영화는 신규 영화로 "
+            "예측할 수 없습니다: "
+            + ", ".join(sorted(overlap))
         )
 
-    missing_columns = [
-        feature
-        for feature in exp["features"]
-        if feature not in data.columns
-    ]
-
-    if missing_columns:
-        raise ValueError(
-            "누락된 특징 열: "
-            + ", ".join(missing_columns)
-        )
-
-    X = data[
+    X = df[
         exp["features"]
     ].copy()
 
-    for col in X.columns:
+    for feature in X:
 
-        if not pd.api.types.is_numeric_dtype(
-            X[col]
+        if str(X[feature].dtype) in (
+            "object",
+            "string",
         ):
-
-            X[col] = (
-                X[col]
+            X[feature] = (
+                X[feature]
                 .astype("string")
                 .str.replace(
                     ",",
                     "",
-                    regex=False
+                    regex=False,
                 )
             )
 
-        X[col] = pd.to_numeric(
-            X[col],
-            errors="raise"
+        X[feature] = pd.to_numeric(
+            X[feature],
+            errors="raise",
         )
 
     if np.isinf(
@@ -282,14 +626,623 @@ def prepare_new_data(df, exp):
 
     if X.isna().all(axis=1).any():
         raise ValueError(
-            "모든 특징이 null인 영화는 예측할 수 없습니다."
+            "모든 특징이 null인 영화가 있습니다."
         )
 
-    return names, X
+    return df, titles, X
 
 
 # ============================================================
-# 7. 학습 엑셀 8개 로딩
+# 6. 기존 결과 CSV 읽기
+# ============================================================
+
+@st.cache_data(show_spinner=False)
+def cached_csv(path, mtime):
+
+    return pd.read_csv(
+        path,
+        encoding="utf-8-sig",
+    )
+
+
+def result_file(name):
+
+    path = OUT / name
+
+    if path.is_file():
+
+        return cached_csv(
+            str(path),
+            path.stat().st_mtime_ns,
+        )
+
+    return None
+
+
+def download(df, name, key):
+
+    st.download_button(
+        "📥 CSV 다운로드",
+        df.to_csv(
+            index=False,
+            na_rep="null",
+        ).encode("utf-8-sig"),
+        file_name=name,
+        mime="text/csv",
+        key=key,
+    )
+
+
+# ============================================================
+# 7. 기존 영화 비교
+# ============================================================
+
+def similar_movies(exp, rowx, n=5):
+
+    train = exp["X"]
+    source = rowx.iloc[0]
+
+    features = [
+        feature
+        for feature in exp["features"]
+        if (
+            pd.notna(source[feature])
+            and train[feature].notna().sum() >= 3
+        )
+    ]
+
+    if not features:
+        return None
+
+    median = train[
+        features
+    ].median()
+
+    std = (
+        train[features]
+        .std()
+        .replace(0, np.nan)
+        .fillna(1)
+    )
+
+    distances = np.sqrt(
+        (
+            (
+                (
+                    train[features].fillna(median)
+                    - source[features]
+                )
+                / std
+            ) ** 2
+        ).mean(axis=1)
+    )
+
+    ids = distances.nsmallest(n).index
+
+    return pd.DataFrame({
+        "비교 영화": (
+            exp["df"]
+            .loc[ids, "movie_title"]
+            .values
+        ),
+        "실제 BEP": np.where(
+            exp["y"].loc[ids].values == 1,
+            "달성",
+            "미달",
+        ),
+        "특징 거리": (
+            distances
+            .loc[ids]
+            .round(2)
+            .values
+        ),
+    })
+
+
+# ============================================================
+# 8. 로지스틱 회귀 기여도
+# ============================================================
+
+def coefficients(payload, X, exp):
+
+    try:
+
+        model = payload["model"]
+
+        imputer = model.named_steps[
+            "imputer"
+        ]
+
+        scaler = model.named_steps[
+            "scaler"
+        ]
+
+        logistic = model.named_steps[
+            "logistic"
+        ]
+
+        transformed = imputer.transform(
+            X[exp["features"]]
+        )
+
+        values = np.asarray(
+            scaler.transform(
+                transformed
+            )
+        ).ravel()
+
+        beta = np.asarray(
+            logistic.coef_
+        ).ravel()
+
+        names = list(
+            exp["features"]
+        )
+
+        if len(beta) > len(names):
+
+            indicator = getattr(
+                imputer,
+                "indicator_",
+                None,
+            )
+
+            indices = getattr(
+                indicator,
+                "features_",
+                [],
+            )
+
+            names += [
+                (
+                    f"{exp['features'][i]}"
+                    " (결측 지표)"
+                )
+                for i in indices
+            ]
+
+        if (
+            len(names) != len(beta)
+            or len(values) != len(beta)
+        ):
+            return None
+
+        result = pd.DataFrame({
+            "특징": [
+                FEATURE_NAMES.get(
+                    feature,
+                    feature,
+                )
+                for feature in names
+            ],
+            "로짓 기여도": np.round(
+                values * beta,
+                3,
+            ),
+        })
+
+        ids = (
+            result["로짓 기여도"]
+            .abs()
+            .nlargest(8)
+            .index
+        )
+
+        return result.loc[ids]
+
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+# ============================================================
+# 9. MPI 흥행 평가 리포트
+# ============================================================
+
+def render_mpi_report(
+    exp,
+    df,
+    X,
+    output,
+    payload,
+    video_summary=None,
+):
+
+    render_header(
+        "MPI 흥행 정량 평가",
+        "개봉 전 특징 기반 BEP 달성 모델 평가",
+    )
+
+    # --------------------------------------------------------
+    # 분석 영화 선택
+    # --------------------------------------------------------
+
+    index = st.selectbox(
+        "분석 영화",
+        options=list(range(len(output))),
+        format_func=lambda i: str(
+            output.iloc[i]["영화"]
+        ),
+        key="mpi_movie_select",
+    )
+
+    selected = output.iloc[index]
+    source = df.iloc[index]
+    rowx = X.iloc[[index]]
+
+    score = float(
+        selected["MPI 점수"]
+    )
+
+    left, right = st.columns(
+        [1, 1.15],
+        gap="medium",
+    )
+
+    # --------------------------------------------------------
+    # MPI 종합 평가
+    # --------------------------------------------------------
+
+    with left:
+
+        with st.container(border=True):
+
+            st.markdown(
+                "#### MPI 종합 평가"
+            )
+
+            # SVG 렌더링 오류 해결
+            render_html(
+                gauge(score),
+                height=205,
+                scrolling=False,
+            )
+
+            info = ""
+
+            info += render_row(
+                "BEP 예측",
+                selected["BEP 예측"],
+            )
+
+            info += render_row(
+                "분류 기준",
+                "MPI 50점 이상: 달성",
+            )
+
+            info += render_row(
+                "기준 모델",
+                exp["name"],
+            )
+
+            info += (
+                '<p class="t-muted">'
+                "MPI = 모델의 BEP=1 출력 × 100"
+                " · 미보정 점수"
+                "</p>"
+            )
+
+            st.markdown(
+                info,
+                unsafe_allow_html=True,
+            )
+
+    # --------------------------------------------------------
+    # 영화 기본 정보
+    # --------------------------------------------------------
+
+    with right:
+
+        code = source.get(
+            "movie_code",
+            "—",
+        )
+
+        valid_count = (
+            len(exp["features"])
+            - int(
+                rowx.isna()
+                .sum(axis=1)
+                .iloc[0]
+            )
+        )
+
+        content = (
+            '<p class="t-muted">'
+            f"영화코드 {safe_html(code)} · "
+            f"관측 특징 {valid_count}/"
+            f"{len(exp['features'])}개"
+            "</p>"
+        )
+
+        content += render_row(
+            "BEP 예측",
+            selected["BEP 예측"],
+        )
+
+        if video_summary is not None:
+
+            content += render_row(
+                "영상 길이",
+                (
+                    f"{video_summary['duration_sec']:.1f}초"
+                ),
+            )
+
+            content += render_row(
+                "분석 프레임",
+                video_summary["sampled_frames"],
+            )
+
+            content += render_row(
+                "컷 탐지 수",
+                video_summary["cut_count"],
+            )
+
+        content += (
+            '<p class="t-muted">'
+            "영상으로 확인할 수 없는 "
+            "정보는 임의로 생성하지 않습니다."
+            "</p>"
+        )
+
+        render_card(
+            str(selected["영화"]),
+            content,
+        )
+
+    # --------------------------------------------------------
+    # WHO / WHEN / WHAT / ONLINE
+    # --------------------------------------------------------
+
+    st.markdown(
+        "### 분석 영역"
+    )
+
+    columns = st.columns(
+        4,
+        gap="small",
+    )
+
+    for col, (
+        area_key,
+        (title, items),
+    ) in zip(
+        columns,
+        AREA.items(),
+    ):
+
+        with col:
+
+            content = ""
+            count = 0
+
+            for (
+                feature,
+                label,
+                unit,
+            ) in items:
+
+                if feature in exp["features"]:
+
+                    content += render_row(
+                        label,
+                        format_value(
+                            source.get(
+                                feature,
+                                np.nan,
+                            ),
+                            unit,
+                        ),
+                    )
+
+                    count += 1
+
+            if count == 0:
+                content = (
+                    '<p class="t-muted">'
+                    "선택 실험에 포함되지 않은 영역"
+                    "</p>"
+                )
+
+            render_card(
+                title,
+                content,
+                area_key,
+            )
+
+    # --------------------------------------------------------
+    # 주요 흥행 예측 요인 / 기존 영화 비교
+    # --------------------------------------------------------
+
+    col1, col2 = st.columns(
+        [1, 1.2],
+        gap="medium",
+    )
+
+    factor = coefficients(
+        payload,
+        rowx,
+        exp,
+    )
+
+    neighbors = similar_movies(
+        exp,
+        rowx,
+    )
+
+    with col1:
+
+        st.markdown(
+            "#### 주요 흥행 예측 요인"
+        )
+
+        if factor is not None:
+
+            st.dataframe(
+                factor,
+                hide_index=True,
+                width="stretch",
+            )
+
+            st.caption(
+                "전처리 후 특징값 × 회귀계수. "
+                "모델의 내부 설명값이며 "
+                "인과관계를 의미하지 않습니다."
+            )
+
+        else:
+
+            st.info(
+                "선택 모델의 특징 기여도를 "
+                "계산할 수 없습니다."
+            )
+
+    with col2:
+
+        st.markdown(
+            "#### 기존 영화와 비교"
+        )
+
+        if neighbors is not None:
+
+            st.dataframe(
+                neighbors,
+                hide_index=True,
+                width="stretch",
+            )
+
+            st.caption(
+                "모델 입력 특징이 가까운 영화입니다. "
+                "장르를 확인하지 못했다면 "
+                "동일 장르 비교로 해석하지 않습니다."
+            )
+
+        else:
+
+            st.info(
+                "비교할 공통 특징값이 부족합니다."
+            )
+
+    # --------------------------------------------------------
+    # OUTPUT / MPI 리포트
+    # --------------------------------------------------------
+
+    st.markdown(
+        "### OUTPUT · MPI 리포트"
+    )
+
+    a, b, c = st.columns(3)
+
+    a.metric(
+        "종합 점수",
+        f"{score:.1f}/100",
+    )
+
+    b.metric(
+        "BEP 예측",
+        selected["BEP 예측"],
+    )
+
+    c.metric(
+        "관측 특징",
+        f"{valid_count}/{len(exp['features'])}",
+    )
+
+    st.markdown(
+        "#### 영역별 세부 지표"
+    )
+
+    details = []
+
+    for area_key, (_, items) in AREA.items():
+
+        for (
+            feature,
+            label,
+            unit,
+        ) in items:
+
+            if feature in exp["features"]:
+
+                details.append({
+                    "영역": area_key,
+                    "세부 지표": label,
+                    "값": format_value(
+                        source.get(
+                            feature,
+                            np.nan,
+                        ),
+                        unit,
+                    ),
+                })
+
+    st.dataframe(
+        pd.DataFrame(details),
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.markdown(
+        "#### 동일 장르 과거작 대비 위치"
+    )
+
+    st.info(
+        "현재 입력 데이터에 비교 가능한 "
+        "장르 정보와 기준이 없다면 동일 장르 "
+        "순위는 계산하지 않습니다. "
+        "대신 위의 특징 유사 영화 비교를 "
+        "참조할 수 있습니다."
+    )
+
+    # --------------------------------------------------------
+    # 최종 리포트 JSON
+    # --------------------------------------------------------
+
+    record = {
+        "영화": str(
+            selected["영화"]
+        ),
+        "실험": exp["name"],
+        "MPI 점수": score,
+        "BEP 예측": str(
+            selected["BEP 예측"]
+        ),
+        "영역별 세부 지표": details,
+        "유사 영화": (
+            neighbors.to_dict("records")
+            if neighbors is not None
+            else []
+        ),
+        "주요 기여 요인": (
+            factor.to_dict("records")
+            if factor is not None
+            else []
+        ),
+        "MPI 정의": (
+            "모델의 BEP=1 출력 × 100"
+        ),
+    }
+
+    st.download_button(
+        "📥 MPI 리포트 JSON 다운로드",
+        json.dumps(
+            record,
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        ).encode("utf-8"),
+        file_name="mpi_report.json",
+        mime="application/json",
+    )
+
+
+# ============================================================
+# 10. 기존 학습 데이터 로딩
 # ============================================================
 
 try:
@@ -298,412 +1251,59 @@ try:
         exp
         for exp in load_experiments()
         if (
-            exp["source"].startswith("master_train_")
-            and exp["source"].endswith(".xlsx")
+            exp["source"].startswith(
+                "master_train_"
+            )
+            and exp["source"].endswith(
+                ".xlsx"
+            )
         )
     ]
+
+    if len(experiments) != 8:
+        raise ValueError(
+            "학습 엑셀 8개가 필요합니다. "
+            f"현재 {len(experiments)}개입니다."
+        )
 
 except Exception as error:
 
     st.error(
-        f"데이터 로딩 실패: {error}"
-    )
-
-    st.stop()
-
-if len(experiments) != 8:
-
-    st.error(
-        "master_train_01~08.xlsx 파일 "
-        "8개가 필요합니다. "
-        f"현재 {len(experiments)}개입니다."
+        f"학습 데이터 로딩 오류: {error}"
     )
 
     st.stop()
 
 
-EXPERIMENTS = {
+EXP = {
     exp["key"]: exp
     for exp in experiments
 }
 
 
-# ============================================================
-# 8. 데이터셋 선택
-# ============================================================
+def choose_experiment(key, default=2):
 
-def choose_experiment(key, last=False):
-
-    keys = list(EXPERIMENTS)
+    keys = list(EXP)
 
     selected = st.selectbox(
-        "데이터셋 선택",
+        "기준 실험",
         keys,
-        index=(
-            len(keys) - 1
-            if last
-            else 0
+        index=min(
+            default,
+            len(keys) - 1,
         ),
-        format_func=lambda k: EXPERIMENTS[k]["name"],
-        key=key
-    )
-
-    return EXPERIMENTS[selected]
-
-
-# ============================================================
-# 9. MPI 점수 계산
-# ============================================================
-
-def calculate_mpi(probabilities):
-
-    values = np.asarray(
-        probabilities,
-        dtype=float
-    )
-
-    return np.round(
-        np.clip(values, 0, 1) * 100,
-        1
-    )
-
-
-# ============================================================
-# 10. 기존 영화별 MPI 결과 생성
-# ============================================================
-
-def build_movie_table(exp):
-
-    predictions = get_result(
-        f"{exp['key']}_predictions.csv"
-    )
-
-    if predictions is None:
-        return None
-
-    table = pd.DataFrame({
-        "영화": predictions["movie_title"],
-        "실제 BEP": predictions["actual"].map({
-            0: "미달",
-            1: "달성"
-        }),
-        "검증 Fold": predictions["fold"]
-    })
-
-    for method in METHODS:
-
-        label = LABELS[method]
-
-        probability = predictions[
-            f"{method}_prob"
-        ].astype(float)
-
-        predicted = (
-            probability >= 0.5
-        ).astype(int)
-
-        table[
-            f"{label} MPI"
-        ] = calculate_mpi(
-            probability
-        )
-
-        table[
-            f"{label} BEP"
-        ] = predicted.map({
-            0: "미달",
-            1: "달성"
-        })
-
-        table[
-            f"{label} 정답"
-        ] = np.where(
-            predicted.to_numpy()
-            == predictions["actual"].to_numpy(),
-            "O",
-            "X"
-        )
-
-    return table
-
-
-# ============================================================
-# 11. 모델 결과표 공통 화면
-# ============================================================
-
-def show_model_results():
-
-    comparison = get_result(
-        "optimization_comparison.csv"
-    )
-
-    if comparison is None:
-
-        st.warning(
-            "먼저 전체 실험을 실행하세요."
-        )
-
-        return
-
-    # --------------------------------------------------------
-    # 11-1. 전체 정확도 점수표
-    # --------------------------------------------------------
-
-    st.subheader(
-        "① 전체 8개 데이터셋 정확도 비교"
-    )
-
-    score_table = comparison.pivot(
-        index="experiment",
-        columns="model",
-        values="accuracy"
-    )
-
-    score_table = score_table.reindex(
-        index=[
-            exp["name"]
-            for exp in experiments
-        ],
-        columns=METHODS
-    )
-
-    score_table = (
-        score_table.rename(
-            columns=LABELS
-        ) * 100
-    )
-
-    st.caption(
-        "정확도 점수 = Accuracy × 100. "
-        "영화 40편 중 정답을 맞힌 비율입니다."
-    )
-
-    st.dataframe(
-        score_table.style.format(
-            "{:.1f}점"
+        format_func=lambda x: (
+            EXP[x]["name"]
+            .removeprefix("master_train_")
         ),
-        use_container_width=True
+        key=key,
     )
 
-    st.bar_chart(
-        score_table
-    )
-
-    # --------------------------------------------------------
-    # 11-2. 최고 성능
-    # --------------------------------------------------------
-
-    valid = comparison.dropna(
-        subset=["accuracy"]
-    )
-
-    if not valid.empty:
-
-        best = valid.loc[
-            valid["accuracy"].idxmax()
-        ]
-
-        a, b, c = st.columns(3)
-
-        a.metric(
-            "최고 정확도 점수",
-            f"{best['accuracy'] * 100:.1f}점"
-        )
-
-        b.metric(
-            "최고 모델",
-            LABELS[
-                best["model"]
-            ]
-        )
-
-        c.metric(
-            "데이터셋",
-            best["experiment"]
-        )
-
-    # --------------------------------------------------------
-    # 11-3. 전체 성능 지표
-    # --------------------------------------------------------
-
-    st.subheader(
-        "② 전체 모델 평가 지표"
-    )
-
-    metrics = comparison.copy()
-
-    metrics["model"] = (
-        metrics["model"]
-        .map(LABELS)
-    )
-
-    metrics["정확도 점수"] = np.round(
-        metrics["accuracy"] * 100,
-        1
-    )
-
-    st.dataframe(
-        metrics,
-        hide_index=True,
-        use_container_width=True
-    )
-
-    download_csv(
-        metrics,
-        "all_model_scores.csv",
-        "download_all_scores"
-    )
-
-    # --------------------------------------------------------
-    # 11-4. 평균 MPI 점수
-    # --------------------------------------------------------
-
-    st.subheader(
-        "③ 데이터셋별 평균 MPI"
-    )
-
-    mpi_rows = []
-
-    for exp in experiments:
-
-        predictions = get_result(
-            f"{exp['key']}_predictions.csv"
-        )
-
-        row = {
-            "데이터셋": exp["name"]
-        }
-
-        for method in METHODS:
-
-            if predictions is None:
-
-                row[LABELS[method]] = np.nan
-
-            else:
-
-                probability = predictions[
-                    f"{method}_prob"
-                ].astype(float)
-
-                row[LABELS[method]] = round(
-                    float(probability.mean() * 100),
-                    1
-                )
-
-        mpi_rows.append(row)
-
-    mpi_table = pd.DataFrame(
-        mpi_rows
-    ).set_index(
-        "데이터셋"
-    )
-
-    st.dataframe(
-        mpi_table,
-        use_container_width=True
-    )
-
-    st.bar_chart(
-        mpi_table
-    )
-
-    st.caption(
-        "MPI는 BEP 달성 모델 출력값 × 100입니다. "
-        "평균 MPI는 모델의 정확도나 품질 점수가 "
-        "아니며 실제 흥행 확률로 보정된 "
-        "수치도 아닙니다."
-    )
-
-    # --------------------------------------------------------
-    # 11-5. 영화별 MPI 결과
-    # --------------------------------------------------------
-
-    st.subheader(
-        "④ 영화별 MPI 및 BEP 예측"
-    )
-
-    exp = choose_experiment(
-        "result_experiment",
-        last=True
-    )
-
-    movie_table = build_movie_table(
-        exp
-    )
-
-    if movie_table is not None:
-
-        st.dataframe(
-            movie_table,
-            hide_index=True,
-            use_container_width=True
-        )
-
-        mpi_columns = [
-            f"{LABELS[method]} MPI"
-            for method in METHODS
-        ]
-
-        st.bar_chart(
-            movie_table.set_index(
-                "영화"
-            )[mpi_columns]
-        )
-
-        # 세 모델 모두 틀린 영화
-        correct_columns = [
-            f"{LABELS[method]} 정답"
-            for method in METHODS
-        ]
-
-        wrong = (
-            movie_table[correct_columns]
-            == "X"
-        ).all(axis=1)
-
-        st.metric(
-            "세 모델 공통 오분류",
-            int(wrong.sum())
-        )
-
-        if wrong.any():
-
-            st.dataframe(
-                movie_table.loc[wrong],
-                hide_index=True,
-                use_container_width=True
-            )
-
-        download_csv(
-            movie_table,
-            "movie_mpi_scores.csv",
-            "download_movie_scores"
-        )
-
-    # --------------------------------------------------------
-    # 11-6. Fold별 최적화 설정
-    # --------------------------------------------------------
-
-    st.subheader(
-        "⑤ Fold별 최적화 설정"
-    )
-
-    settings = get_result(
-        f"{exp['key']}_settings.csv"
-    )
-
-    if settings is not None:
-
-        st.dataframe(
-            settings,
-            hide_index=True,
-            use_container_width=True
-        )
+    return EXP[selected]
 
 
 # ============================================================
-# 12. 사이드바
+# 11. 사이드바
 # ============================================================
 
 st.sidebar.title(
@@ -711,359 +1311,169 @@ st.sidebar.title(
 )
 
 st.sidebar.caption(
-    "영화 40편 × 8개 학습 실험"
+    "영화 40편 · 8개 학습 실험"
 )
+
+MENU = [
+    "프로젝트 개요",
+    "분석 파이프라인",
+    "데이터 관리",
+    "모델 결과표",
+    "종합 결과 해석",
+    "신규 영화 시연",
+    "MPI 흥행 평가",
+]
 
 menu = st.sidebar.radio(
     "메뉴",
-    [
-        "프로젝트 개요",
-        "분석 파이프라인",
-        "데이터 관리",
-        "모델 결과표",
-        "종합 결과 해석",
-        "신규 영화 시연"
-    ]
+    MENU,
+    index=5,
 )
 
 st.sidebar.divider()
 
-st.sidebar.metric(
-    "최적화 설정",
+st.sidebar.caption(
+    f"로지스틱 회귀 최적화 "
     f"{SEARCH_COMBINATIONS}개 조합"
 )
 
-run_clicked = st.sidebar.button(
+train_clicked = st.sidebar.button(
     "▶ 전체 실험 실행 / 모델 저장",
     type="primary",
-    use_container_width=True
+    width="stretch",
 )
-
-st.title(
-    "🎬 Trailer Lab"
-)
-
-st.caption(
-    "8개 데이터셋 · 로지스틱 회귀 · "
-    "48개 최적화 조합 · MPI 점수"
-)
-
-st.divider()
 
 
 # ============================================================
-# 13. 전체 실험 실행
+# 12. 기존 8개 실험 실행
 # ============================================================
 
-if run_clicked:
+if train_clicked:
 
     st.header(
-        "실시간 분석 진행 상황"
+        "8개 데이터셋 검증 및 모델 저장"
     )
 
-    # --------------------------------------------------------
-    # 13-1. 진행률 지표
-    # --------------------------------------------------------
-
-    a, b, c = st.columns(3)
-
-    progress_metric = a.empty()
-    fold_metric = b.empty()
-    saved_metric = c.empty()
-
-    progress_metric.metric(
-        "진행률",
-        "0%"
+    progress = st.progress(
+        0,
+        text="실험 준비 중",
     )
 
-    fold_metric.metric(
-        "완료 Fold",
-        "0/40"
-    )
-
-    saved_metric.metric(
-        "저장 모델",
-        "0/8"
-    )
-
-    progress_bar = st.progress(
-        0.0,
-        text="분석 준비 중"
-    )
-
-    current_status = st.empty()
-
-    st.subheader(
-        "실험별 진행 상태"
-    )
-
-    status_area = st.empty()
-
-    st.subheader(
-        "실시간 분석 로그"
-    )
-
-    log_area = st.empty()
-
-    st.subheader(
-        "완료된 실험 결과"
-    )
-
-    result_area = st.empty()
-
-    # --------------------------------------------------------
-    # 13-2. 상태 변수
-    # --------------------------------------------------------
-
-    states = {
-        exp["name"]: "대기"
-        for exp in experiments
-    }
+    info = st.empty()
+    log_view = st.empty()
 
     logs = []
-    completed_rows = []
+    result_rows = []
 
-    # nonlocal SyntaxError 방지
-    saved_models = [0]
-
-    # --------------------------------------------------------
-    # 13-3. 화면 갱신
-    # --------------------------------------------------------
-
-    def refresh_status():
-
-        status_df = pd.DataFrame([
-            {
-                "실험": name,
-                "상태": value
-            }
-            for name, value in states.items()
-        ])
-
-        status_area.dataframe(
-            status_df,
-            hide_index=True,
-            use_container_width=True
-        )
-
-        log_area.code(
-            "\n".join(logs[-25:]),
-            language="text"
-        )
-
-    # --------------------------------------------------------
-    # 13-4. 실시간 분석 콜백
-    # --------------------------------------------------------
-
-    def update_progress(event):
+    def on_progress(event):
 
         event_type = event["type"]
 
-        name = event.get(
-            "experiment",
-            ""
-        )
-
-        # 실험 시작
         if event_type == "experiment_start":
 
-            states[name] = "분석 중"
-
-            current_status.info(
-                f"{name}\n\n"
-                f"영화 {event['n_movies']}편 · "
-                f"특징 {event['n_features']}개 · "
-                f"원본 null {event['missing']}개"
+            info.info(
+                f"{event['experiment']} · "
+                f"{event['n_features']}개 특징 검증 중"
             )
 
-            logs.append(
-                f"▶ {name} 분석 시작"
-            )
-
-        # Fold 시작
-        elif event_type == "fold_start":
-
-            fold = event["fold"]
-
-            states[name] = (
-                f"Fold {fold}/5 진행 중"
-            )
-
-            logs.append(
-                f"[{name}] Fold {fold}/5 시작"
-            )
-
-        # 모델 학습 단계
-        elif event_type == "stage_complete":
-
-            logs.append(
-                f"  {event['stage']}"
-            )
-
-        # Fold 완료
         elif event_type == "fold_complete":
 
-            chosen = event["selected"]
-
-            completed = event["completed_folds"]
-            total = event["total_folds"]
-
-            rate = float(
-                event["progress"]
-            )
-
-            progress_metric.metric(
-                "진행률",
-                f"{rate:.0%}"
-            )
-
-            fold_metric.metric(
-                "완료 Fold",
-                f"{completed}/{total}"
-            )
-
-            progress_bar.progress(
-                rate,
+            progress.progress(
+                float(event["progress"]),
                 text=(
-                    f"외부 Fold {completed}/{total} 완료"
-                )
+                    "외부 Fold "
+                    f"{event['completed_folds']}/"
+                    f"{event['total_folds']} 완료"
+                ),
             )
 
-            logs.append(
-                f"✓ {name} | Fold {event['fold']} "
-                f"| {chosen['penalty']} "
-                f"| C={chosen['C']} "
-                f"| {chosen['imputer']} "
-                f"| indicator={chosen['add_indicator']} "
-                f"| {chosen['scaler']} "
-                f"| 내부 정확도 "
-                f"{chosen['inner_accuracy']:.1%}"
-            )
-
-        # 최종 모델 학습
-        elif event_type == "model_start":
-
-            states[name] = "최종 모델 학습 중"
-
-            current_status.info(
-                f"{name}\n\n"
-                "기존 영화 40편으로 "
-                "최종 모델을 학습하고 있습니다."
-            )
-
-            logs.append(
-                f"최종 모델 학습: {name}"
-            )
-
-        # 모델 저장 완료
         elif event_type == "model_saved":
 
-            saved_models[0] += 1
-
-            saved_metric.metric(
-                "저장 모델",
-                f"{saved_models[0]}/8"
-            )
-
             logs.append(
-                f"모델 저장 완료: {name}"
+                f"✓ {event['experiment']} 모델 저장"
             )
 
-        # 실험 하나 완료
-        elif event_type == "experiment_complete":
-
-            states[name] = "완료"
-
-            completed_rows.extend(
-                event["rows"]
+            log_view.code(
+                "\n".join(logs),
+                language="text",
             )
-
-            completed_df = pd.DataFrame(
-                completed_rows
-            )
-
-            completed_df["정확도 점수"] = np.round(
-                completed_df["accuracy"] * 100,
-                1
-            )
-
-            completed_df["model"] = (
-                completed_df["model"]
-                .map(LABELS)
-            )
-
-            result_area.dataframe(
-                completed_df[
-                    [
-                        "experiment",
-                        "model",
-                        "정확도 점수",
-                        "f1",
-                        "roc_auc"
-                    ]
-                ],
-                hide_index=True,
-                use_container_width=True
-            )
-
-        # 전체 완료
-        elif event_type == "all_complete":
-
-            progress_bar.progress(
-                1.0,
-                text="전체 분석 완료"
-            )
-
-            progress_metric.metric(
-                "진행률",
-                "100%"
-            )
-
-            current_status.success(
-                "8개 데이터셋 분석과 "
-                "모델 저장이 완료되었습니다."
-            )
-
-            logs.append(
-                "■ 전체 8개 실험 완료"
-            )
-
-        refresh_status()
-
-    refresh_status()
-
-    # --------------------------------------------------------
-    # 13-5. 실제 전체 분석 시작
-    # --------------------------------------------------------
 
     try:
 
-        run_optimization(
-            progress_callback=update_progress
+        OUT.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        for index, exp in enumerate(
+            experiments
+        ):
+
+            on_progress({
+                "type": "experiment_start",
+                "experiment": exp["name"],
+                "n_features": len(
+                    exp["features"]
+                ),
+            })
+
+            rows = evaluate_experiment(
+                exp,
+                progress_callback=on_progress,
+                experiment_index=index,
+                total_experiments=8,
+            )
+
+            result_rows.extend(
+                rows
+            )
+
+            save_trained_model(
+                exp,
+                on_progress,
+            )
+
+        pd.DataFrame(
+            result_rows
+        ).to_csv(
+            OUT / "optimization_comparison.csv",
+            index=False,
+            encoding="utf-8-sig",
         )
 
         st.cache_data.clear()
 
+        progress.progress(
+            1.0,
+            text="모든 실험 완료",
+        )
+
         st.success(
-            "전체 분석 완료! "
-            "아래에서 8개 실험 결과를 확인하세요."
+            "8개 실험 완료 · 모델 8개 저장"
         )
 
-        st.divider()
-
-        st.header(
-            "🏆 전체 실험 최종 결과"
+        st.dataframe(
+            pd.DataFrame(result_rows),
+            hide_index=True,
+            width="stretch",
         )
-
-        show_model_results()
 
     except Exception as error:
 
         st.error(
-            f"분석 중 오류가 발생했습니다: {error}"
+            f"실험 오류: {error}"
         )
 
     st.stop()
+
+
+# ============================================================
+# 13. 결과 불러오기
+# ============================================================
+
+results = result_file(
+    "optimization_comparison.csv"
+)
 
 
 # ============================================================
@@ -1072,14 +1482,16 @@ if run_clicked:
 
 if menu == "프로젝트 개요":
 
-    st.header(
-        "프로젝트 개요"
+    render_header(
+        "🎬 Trailer Lab",
+        "영화 흥행 예측 및 예고편 분석 시스템",
     )
 
     st.write(
-        "기존 영화 40편에 대해 "
-        "8개 독립 특징 조합을 사용하여 "
-        "BEP 달성 여부를 분류합니다."
+        "기존 영화 40편의 학습 데이터를 "
+        "8가지 특징 조합으로 분석하고, "
+        "신규 MP4 예고편에서 영상 특징을 "
+        "추출하여 MPI를 산출합니다."
     )
 
     overview = pd.DataFrame([
@@ -1088,16 +1500,15 @@ if menu == "프로젝트 개요":
             "영화 수": len(exp["X"]),
             "특징 수": len(exp["features"]),
             "원본 null": int(
-                exp["X"].isna().sum().sum()
+                exp["X"]
+                .isna()
+                .sum()
+                .sum()
             ),
-            "저장 모델": (
-                "있음"
-                if (
-                    MODEL_DIR
-                    / f"{exp['key']}_model.joblib"
-                ).exists()
-                else "없음"
-            )
+            "모델 저장 여부": (
+                MODEL_DIR
+                / f"{exp['key']}_model.joblib"
+            ).exists(),
         }
         for exp in experiments
     ])
@@ -1105,15 +1516,14 @@ if menu == "프로젝트 개요":
     st.dataframe(
         overview,
         hide_index=True,
-        use_container_width=True
+        width="stretch",
     )
 
-    st.info(
-        "전체 실험 실행 버튼은 8개 데이터셋을 "
-        "각각 학습하고 성능을 평가한 뒤 "
-        "최종 모델 8개를 저장합니다.\n\n"
-        "신규 영화 시연에서는 저장된 모델로 "
-        "신규 데이터만 예측합니다."
+    st.warning(
+        "MP4 영상만으로 배우·감독 이력, "
+        "온라인 댓글, 검색 관심도 등의 "
+        "특징은 알 수 없습니다. "
+        "추가 데이터를 입력해야 합니다."
     )
 
 
@@ -1123,52 +1533,52 @@ if menu == "프로젝트 개요":
 
 elif menu == "분석 파이프라인":
 
-    st.header(
-        "분석 파이프라인"
+    render_header(
+        "분석 파이프라인",
+        "데이터 수집부터 MPI 산출까지",
     )
 
     st.markdown(
         """
-### 1. 학습 데이터 준비
-- 기존 영화 40편
-- master_train_01~08.xlsx
-- 8개 독립 실험
-- 원본 null 보존
-- comparison.csv 제외
+### 전체 분석 과정
 
-### 2. 외부 5-Fold 교차검증
-- 기존 L2 모델
-- L1 정규화 모델
-- 48개 설정 최적화 모델
+1. **기존 영화 40편 × 8개 데이터셋**
+   - 각 실험의 특징값을 독립적으로 로딩
+   - 기존 결측값은 그대로 유지
 
-### 3. 내부 3-Fold 최적화
-- 중앙값 / KNN 결측값 대체
-- add_indicator False / True
-- StandardScaler / RobustScaler
-- L1 / L2 정규화
-- C = 0.05 / 0.5 / 2.0
+2. **로지스틱 회귀 모델 비교**
+   - L2 기본 모델
+   - L1 정규화 모델
+   - 48개 조합 최적화 모델
 
-### 4. 최종 모델 저장
-- 각 데이터셋의 영화 40편으로 최종 학습
-- trained_models 폴더에 모델 8개 저장
+3. **모델 평가**
+   - 외부 Stratified 5-Fold
+   - 최적화 모델의 내부 Stratified 3-Fold
+   - 정확도, 정밀도, 재현율, F1, AUC
 
-### 5. 전체 결과 분석
-- 정확도 점수
-- Precision / Recall / F1 / ROC-AUC
-- 영화별 MPI
-- 오분류 영화 확인
+4. **신규 영화 MP4 분석**
+   - 컷 전환 횟수
+   - 어두운 프레임 비율
+   - OCR 기반 텍스트 영역 특징
 
-### 6. 신규 영화 예측
-- 신규 데이터 업로드
-- 저장 모델 불러오기
-- 재학습 없이 BEP 예측 및 MPI 계산
+5. **추가 데이터 결합**
+   - 배우 및 감독 이력
+   - 개봉 시장 정보
+   - 온라인 반응 및 검색 관심도
+
+6. **MPI 흥행 평가**
+   - 저장된 모델로 BEP 예측
+   - MPI 점수 산출
+   - 영역별 세부 특징
+   - 유사 영화 비교
+   - 주요 모델 기여 요인
+   - 최종 MPI 리포트
         """
     )
 
-    st.warning(
-        "실제 사전 흥행 예측에서는 "
-        "예측 시점 이후에만 알 수 있는 데이터를 "
-        "입력하면 안 됩니다."
+    st.info(
+        "신규 영화 분석에서는 저장된 모델을 "
+        "사용하며 다시 학습하지 않습니다."
     )
 
 
@@ -1178,34 +1588,40 @@ elif menu == "분석 파이프라인":
 
 elif menu == "데이터 관리":
 
-    st.header(
-        "데이터 관리"
+    render_header(
+        "데이터 관리",
+        "학습용 데이터 및 결측 현황",
     )
 
     exp = choose_experiment(
         "data_experiment"
     )
 
-    a, b, c = st.columns(3)
+    c1, c2, c3 = st.columns(3)
 
-    a.metric(
+    c1.metric(
         "영화 수",
-        len(exp["X"])
+        len(exp["X"]),
     )
 
-    b.metric(
+    c2.metric(
         "특징 수",
-        len(exp["features"])
+        len(exp["features"]),
     )
 
-    c.metric(
-        "원본 null",
-        int(exp["X"].isna().sum().sum())
+    c3.metric(
+        "결측값 수",
+        int(
+            exp["X"]
+            .isna()
+            .sum()
+            .sum()
+        ),
     )
 
     tab1, tab2 = st.tabs([
-        "원본 데이터",
-        "결측 현황"
+        "학습 데이터",
+        "결측 현황",
     ])
 
     with tab1:
@@ -1213,38 +1629,38 @@ elif menu == "데이터 관리":
         st.dataframe(
             exp["df"].fillna("null"),
             hide_index=True,
-            use_container_width=True
-        )
-
-        download_csv(
-            exp["df"],
-            "training_data.csv",
-            "download_training"
+            width="stretch",
         )
 
     with tab2:
 
         missing = pd.DataFrame({
             "특징": exp["features"],
-            "null 수": (
-                exp["X"].isna().sum().values
+            "결측값 수": (
+                exp["X"]
+                .isna()
+                .sum()
+                .values
             ),
-            "결측률(%)": (
-                100
-                * exp["X"].isna().mean().values
-            )
+            "결측률 (%)": (
+                exp["X"]
+                .isna()
+                .mean()
+                .values
+                * 100
+            ).round(1),
         })
 
         st.dataframe(
             missing,
             hide_index=True,
-            use_container_width=True
+            width="stretch",
         )
 
         st.bar_chart(
-            missing.set_index("특징")[
-                "결측률(%)"
-            ]
+            missing.set_index(
+                "특징"
+            )["결측률 (%)"]
         )
 
 
@@ -1254,11 +1670,58 @@ elif menu == "데이터 관리":
 
 elif menu == "모델 결과표":
 
-    st.header(
-        "🏆 전체 8개 실험 결과표"
+    render_header(
+        "모델 결과표",
+        "8개 데이터셋 × 3개 로지스틱 회귀 모델",
     )
 
-    show_model_results()
+    if results is None:
+
+        st.warning(
+            "먼저 전체 실험을 실행하세요."
+        )
+
+    else:
+
+        pivot = (
+            results.pivot(
+                index="experiment",
+                columns="model",
+                values="accuracy",
+            )
+            .rename(
+                columns=LABELS
+            )
+        )
+
+        st.markdown(
+            "#### 정확도 점수 (%)"
+        )
+
+        st.dataframe(
+            (pivot * 100).round(1),
+            width="stretch",
+        )
+
+        st.bar_chart(
+            pivot * 100
+        )
+
+        st.markdown(
+            "#### 세부 성능 지표"
+        )
+
+        st.dataframe(
+            results,
+            hide_index=True,
+            width="stretch",
+        )
+
+        download(
+            results,
+            "optimization_comparison.csv",
+            "download_comparison",
+        )
 
 
 # ============================================================
@@ -1267,355 +1730,782 @@ elif menu == "모델 결과표":
 
 elif menu == "종합 결과 해석":
 
-    st.header(
-        "종합 결과 해석"
+    render_header(
+        "종합 결과 해석",
+        "기존 영화 교차검증 결과",
     )
 
     exp = choose_experiment(
-        "analysis_experiment"
+        "interpret_experiment"
     )
 
-    comparison = get_result(
-        "optimization_comparison.csv"
-    )
+    if results is not None:
 
-    if comparison is None:
+        selected_result = results[
+            results["experiment"]
+            == exp["name"]
+        ]
 
-        st.warning(
-            "먼저 전체 실험을 실행하세요."
+        st.dataframe(
+            selected_result,
+            hide_index=True,
+            width="stretch",
         )
 
-        st.stop()
-
-    subset = comparison[
-        comparison["experiment"] == exp["name"]
-    ].copy()
-
-    subset["model"] = (
-        subset["model"].map(
-            LABELS
-        )
+    predictions = result_file(
+        f"{exp['key']}_predictions.csv"
     )
 
-    subset["정확도 점수"] = np.round(
-        subset["accuracy"] * 100,
-        1
-    )
+    if predictions is not None:
 
-    st.subheader(
-        "선택한 데이터셋의 모델 성능"
-    )
-
-    st.dataframe(
-        subset,
-        hide_index=True,
-        use_container_width=True
-    )
-
-    # --------------------------------------------------------
-    # 영화별 MPI 및 오분류
-    # --------------------------------------------------------
-
-    movie = build_movie_table(
-        exp
-    )
-
-    if movie is not None:
-
-        st.subheader(
-            "영화별 MPI 및 예측 결과"
+        st.markdown(
+            "#### 기존 영화별 예측 결과"
         )
 
         st.dataframe(
-            movie,
+            predictions,
             hide_index=True,
-            use_container_width=True
+            width="stretch",
         )
 
-        for method in METHODS:
+        download(
+            predictions,
+            "oof_predictions.csv",
+            "download_oof",
+        )
 
-            label = LABELS[method]
-
-            wrong = movie.loc[
-                movie[
-                    f"{label} 정답"
-                ] == "X"
-            ]
-
-            with st.expander(
-                f"{label} 오분류 영화 "
-                f"{len(wrong)}편"
-            ):
-
-                st.dataframe(
-                    wrong,
-                    hide_index=True,
-                    use_container_width=True
-                )
-
-    # --------------------------------------------------------
-    # Fold별 최적화 설정
-    # --------------------------------------------------------
-
-    settings = get_result(
+    settings = result_file(
         f"{exp['key']}_settings.csv"
     )
 
     if settings is not None:
 
-        st.subheader(
-            "Fold별 최적화 설정"
-        )
-
-        st.dataframe(
-            settings,
-            hide_index=True,
-            use_container_width=True
-        )
-
-    # --------------------------------------------------------
-    # 혼동행렬
-    # --------------------------------------------------------
-
-    st.subheader(
-        "모델별 혼동행렬"
-    )
-
-    for method in METHODS:
-
-        confusion = get_result(
-            f"{exp['key']}_{method}_confusion.csv"
-        )
-
         with st.expander(
-            LABELS[method]
+            "Fold별 최적 설정"
         ):
 
-            if confusion is not None:
+            st.dataframe(
+                settings,
+                width="stretch",
+            )
 
-                st.dataframe(
-                    confusion,
-                    hide_index=True,
-                    use_container_width=True
-                )
+    st.caption(
+        "이 화면은 기존 40편의 "
+        "Out-of-Fold 검증 결과입니다."
+    )
 
 
 # ============================================================
 # 19. 신규 영화 시연
-# 8개 실험과 별도
+# MP4 업로드 / 분석 / 진행률 / 예측
 # ============================================================
 
 elif menu == "신규 영화 시연":
 
-    st.header(
-        "신규 영화 BEP 및 MPI 예측"
+    render_header(
+        "신규 영화 시연",
+        "MP4 예고편 업로드 및 자동 영상 분석",
+    )
+
+    mode = st.radio(
+        "입력 방식",
+        [
+            "🎞 MP4 예고편 분석",
+            "📊 전처리 엑셀/CSV만 분석",
+        ],
+        horizontal=True,
     )
 
     exp = choose_experiment(
         "new_experiment",
-        last=True
+        default=2,
     )
 
     st.caption(
-        f"선택 모델: {exp['name']} | "
-        f"학습 영화 {len(exp['X'])}편 | "
-        f"특징 {len(exp['features'])}개"
+        f"선택 모델: {exp['name']} · "
+        f"입력 특징 {len(exp['features'])}개"
     )
 
-    # --------------------------------------------------------
-    # 19-1. 입력 양식
-    # --------------------------------------------------------
-
-    template = pd.DataFrame({
-        "movie_title": [
-            "영화 A",
-            "영화 B",
-            "영화 C"
-        ]
-    })
-
-    for feature in exp["features"]:
-
-        template[feature] = np.nan
-
-    st.download_button(
-        "📥 신규 영화 입력 양식",
-        data=template.to_csv(
-            index=False,
-            na_rep="null"
-        ).encode("utf-8-sig"),
-        file_name="new_movies_template.csv",
-        mime="text/csv"
-    )
+    video_file = None
+    other_file = None
+    other_df = None
+    title = ""
+    use_ocr = False
+    manual = {}
+    allow_missing = False
 
     # --------------------------------------------------------
-    # 19-2. 파일 업로드
+    # 19-1. MP4 업로드
     # --------------------------------------------------------
 
-    uploaded = st.file_uploader(
-        "신규 영화 CSV/XLSX 업로드",
-        type=[
-            "csv",
-            "xlsx"
-        ]
-    )
+    if mode.startswith("🎞"):
 
-    analyze = st.button(
-        "▶ 신규 영화만 분석",
-        type="primary",
-        disabled=(uploaded is None),
-        use_container_width=True
-    )
-
-    if uploaded is not None:
-
-        try:
-
-            incoming = read_uploaded_file(
-                uploaded
-            )
-
-            st.dataframe(
-                incoming.fillna("null"),
-                hide_index=True,
-                use_container_width=True
-            )
-
-        except Exception as error:
-
-            st.error(
-                f"업로드 오류: {error}"
-            )
-
-            incoming = None
-
-    else:
-
-        incoming = None
-
-        st.info(
-            "파일을 업로드하면 분석 버튼이 활성화됩니다."
+        video_file = st.file_uploader(
+            "신규 영화 예고편 MP4 업로드",
+            type=["mp4"],
+            key="upload_mp4",
         )
 
-    # --------------------------------------------------------
-    # 19-3. 저장 모델로 신규 영화 예측
-    # --------------------------------------------------------
+        if video_file is not None:
 
-    if analyze and incoming is not None:
-
-        try:
-
-            with st.status(
-                "신규 영화 예측 진행",
-                expanded=True
-            ) as status:
-
-                st.write(
-                    "1. 신규 영화 특징값 검증"
-                )
-
-                titles, X_new = prepare_new_data(
-                    incoming,
-                    exp
-                )
-
-                st.write(
-                    "2. 저장된 최적화 모델 불러오기"
-                )
-
-                payload = load_trained_model(
-                    exp
-                )
-
-                model = payload["model"]
-
-                st.write(
-                    "3. 신규 영화 BEP 및 MPI 계산"
-                )
-
-                # 기존 학습 데이터를 다시 학습하지 않음
-                # fit() 호출 없음
-                probabilities = (
-                    model.predict_proba(
-                        X_new[payload["features"]]
-                    )[:, 1]
-                )
-
-                predicted = np.where(
-                    probabilities >= 0.5,
-                    "달성",
-                    "미달"
-                )
-
-                null_count = (
-                    X_new.isna()
-                    .sum(axis=1)
-                    .to_numpy()
-                )
-
-                output = pd.DataFrame({
-                    "영화": titles.to_numpy(),
-                    "MPI 점수": calculate_mpi(
-                        probabilities
-                    ),
-                    "BEP 예측": predicted,
-                    "모델 출력값": np.round(
-                        probabilities,
-                        4
-                    ),
-                    "null 개수": null_count,
-                    "결측률(%)": np.round(
-                        null_count
-                        / len(exp["features"])
-                        * 100,
-                        1
-                    )
-                })
-
-                status.update(
-                    label="신규 영화 예측 완료",
-                    state="complete"
-                )
-
-            st.subheader(
-                "신규 영화 MPI 결과"
+            st.video(
+                video_file
             )
 
-            st.dataframe(
-                output,
-                hide_index=True,
-                use_container_width=True
+            title = st.text_input(
+                "영화 제목",
+                value=Path(
+                    video_file.name
+                ).stem,
             )
 
-            st.bar_chart(
-                output.set_index("영화")[
-                    "MPI 점수"
-                ]
+        else:
+
+            title = st.text_input(
+                "영화 제목"
             )
 
-            st.subheader(
-                "사용한 최적화 모델 설정"
-            )
+        other_file = st.file_uploader(
+            (
+                "추가 특징 데이터 업로드 "
+                "(엑셀 또는 CSV, 선택)"
+            ),
+            type=["xlsx", "csv"],
+            key="upload_extra",
+        )
 
-            st.json(
-                payload["params"]
-            )
+        video_features = [
+            feature
+            for feature in VIDEO_FEATURES
+            if feature in exp["features"]
+        ]
 
-            download_csv(
-                output,
-                "new_movie_mpi.csv",
-                "download_new_movie"
+        if video_features:
+
+            use_ocr = st.checkbox(
+                "OCR로 화면 텍스트 면적 분석",
+                value=True,
             )
 
             st.caption(
-                "MPI는 모델의 BEP 달성 출력값에 "
-                "100을 곱한 프로젝트 지수입니다. "
-                "실제 흥행 성공 확률로 보정된 "
-                "점수는 아닙니다."
+                "한국어·영어 OCR을 사용하며, "
+                "처음 실행하면 모델 다운로드가 "
+                "필요할 수 있습니다."
+            )
+
+        st.info(
+            "MP4에서 계산한 영상 특징은 "
+            "업로드한 엑셀의 동일한 영상 특징보다 "
+            "우선 적용됩니다."
+        )
+
+        # ----------------------------------------------------
+        # 수동 특징 입력
+        # ----------------------------------------------------
+
+        with st.expander(
+            "추가 특징값 수동 입력",
+            expanded=other_file is None,
+        ):
+
+            for feature in exp["features"]:
+
+                if feature not in VIDEO_FEATURES:
+
+                    manual[feature] = (
+                        st.number_input(
+                            FEATURE_NAMES.get(
+                                feature,
+                                feature,
+                            ),
+                            value=None,
+                            placeholder="미입력 (null)",
+                            format="%.6f",
+                            key=f"manual_{feature}",
+                        )
+                    )
+
+        allow_missing = st.checkbox(
+            (
+                "부족한 특징을 null로 처리하고 "
+                "저장 모델의 결측 대체 기능 사용 "
+                "(실험용)"
+            ),
+            value=False,
+        )
+
+        if other_file is not None:
+
+            try:
+
+                other_df = read_table(
+                    other_file
+                )
+
+                st.markdown(
+                    "#### 추가 데이터 미리보기"
+                )
+
+                st.dataframe(
+                    other_df.fillna("null"),
+                    hide_index=True,
+                    width="stretch",
+                )
+
+            except Exception as error:
+
+                st.error(
+                    f"추가 데이터 읽기 실패: {error}"
+                )
+
+                other_df = None
+
+    # --------------------------------------------------------
+    # 19-2. 전처리 데이터만 업로드
+    # --------------------------------------------------------
+
+    else:
+
+        data_file = st.file_uploader(
+            "전처리 완료 CSV/XLSX 업로드",
+            type=["xlsx", "csv"],
+            key="upload_data",
+        )
+
+        if data_file is not None:
+
+            try:
+
+                other_df = read_table(
+                    data_file
+                )
+
+                st.dataframe(
+                    other_df.fillna("null"),
+                    hide_index=True,
+                    width="stretch",
+                )
+
+            except Exception as error:
+
+                st.error(
+                    f"파일 읽기 실패: {error}"
+                )
+
+    # --------------------------------------------------------
+    # 19-3. 입력 데이터 템플릿
+    # --------------------------------------------------------
+
+    with st.expander(
+        "신규 영화 입력 템플릿"
+    ):
+
+        template = pd.DataFrame([
+            {
+                "movie_title": "신규 영화",
+                **{
+                    feature: np.nan
+                    for feature in exp["features"]
+                },
+            }
+        ])
+
+        download(
+            template,
+            "new_movie_template.csv",
+            "download_template",
+        )
+
+    # --------------------------------------------------------
+    # 19-4. 분석 버튼
+    # --------------------------------------------------------
+
+    if mode.startswith("🎞"):
+
+        ready = (
+            video_file is not None
+            and bool(title.strip())
+        )
+
+    else:
+
+        ready = other_df is not None
+
+    clicked = st.button(
+        (
+            "▶ 영상 분석 및 MPI 계산 시작"
+            if mode.startswith("🎞")
+            else "▶ MPI 계산 시작"
+        ),
+        type="primary",
+        width="stretch",
+        disabled=not ready,
+    )
+
+    # --------------------------------------------------------
+    # 19-5. 실제 분석 진행률
+    # --------------------------------------------------------
+
+    if clicked:
+
+        progress = st.progress(
+            0,
+            text="분석 준비 중",
+        )
+
+        status = st.empty()
+        logs = []
+
+        def update_progress(
+            value,
+            message,
+        ):
+
+            progress.progress(
+                float(
+                    np.clip(
+                        value,
+                        0,
+                        1,
+                    )
+                ),
+                text=message,
+            )
+
+            if (
+                not logs
+                or logs[-1] != message
+            ):
+
+                logs.append(message)
+
+                status.code(
+                    "\n".join(
+                        logs[-8:]
+                    ),
+                    language="text",
+                )
+
+        try:
+
+            video_summary = None
+
+            # ------------------------------------------------
+            # MP4 분석
+            # ------------------------------------------------
+
+            if mode.startswith("🎞"):
+
+                update_progress(
+                    0.01,
+                    "MP4 업로드 파일 확인 중",
+                )
+
+                with NamedTemporaryFile(
+                    suffix=".mp4",
+                    delete=False,
+                ) as temp:
+
+                    temp_path = Path(
+                        temp.name
+                    )
+
+                    video_file.seek(0)
+
+                    while True:
+
+                        chunk = video_file.read(
+                            1024 * 1024
+                        )
+
+                        if not chunk:
+                            break
+
+                        temp.write(chunk)
+
+                try:
+
+                    video_summary = analyze_trailer(
+                        temp_path,
+                        progress=lambda p, msg: (
+                            update_progress(
+                                0.07 + 0.72 * p,
+                                msg,
+                            )
+                        ),
+                        use_ocr=use_ocr,
+                    )
+
+                finally:
+
+                    temp_path.unlink(
+                        missing_ok=True
+                    )
+
+                update_progress(
+                    0.82,
+                    "영상 특징 추출 완료 · 추가 데이터 통합",
+                )
+
+                # --------------------------------------------
+                # 추가 데이터가 있으면 사용
+                # --------------------------------------------
+
+                if other_df is not None:
+
+                    if len(
+                        other_df.dropna(
+                            how="all"
+                        )
+                    ) != 1:
+
+                        raise ValueError(
+                            "MP4 하나와 결합하는 "
+                            "추가 데이터는 영화 1행이어야 합니다."
+                        )
+
+                    df = (
+                        other_df
+                        .dropna(how="all")
+                        .reset_index(drop=True)
+                        .copy()
+                    )
+
+                else:
+
+                    df = pd.DataFrame([
+                        {
+                            "movie_title": title,
+                        }
+                    ])
+
+                df.loc[
+                    0,
+                    "movie_title",
+                ] = title.strip()
+
+                # --------------------------------------------
+                # 수동 입력값 결합
+                # --------------------------------------------
+
+                for (
+                    feature,
+                    value,
+                ) in manual.items():
+
+                    if (
+                        feature not in df.columns
+                        or pd.isna(
+                            df.loc[0, feature]
+                        )
+                    ):
+
+                        df.loc[
+                            0,
+                            feature,
+                        ] = value
+
+                # --------------------------------------------
+                # 영상 특징값 우선 적용
+                # --------------------------------------------
+
+                for feature in VIDEO_FEATURES:
+
+                    if feature in exp["features"]:
+
+                        df.loc[
+                            0,
+                            feature,
+                        ] = video_summary[
+                            feature
+                        ]
+
+                # --------------------------------------------
+                # 존재하지 않는 컬럼은 NaN
+                # --------------------------------------------
+
+                for feature in exp["features"]:
+
+                    if feature not in df.columns:
+
+                        df[feature] = np.nan
+
+                # --------------------------------------------
+                # 누락 특징 검증
+                # --------------------------------------------
+
+                missing = [
+                    feature
+                    for feature in exp["features"]
+                    if pd.isna(
+                        df.loc[0, feature]
+                    )
+                ]
+
+                if (
+                    missing
+                    and not allow_missing
+                ):
+
+                    raise ValueError(
+                        "미입력 특징: "
+                        + ", ".join(missing)
+                        + "\n추가 데이터 입력 또는 "
+                        "결측 처리 동의가 필요합니다."
+                    )
+
+            else:
+
+                df = other_df
+
+            # ------------------------------------------------
+            # 전처리 입력 검증
+            # ------------------------------------------------
+
+            update_progress(
+                0.87,
+                "입력 특징 검증 중",
+            )
+
+            df, titles, X = prepare_table(
+                df,
+                exp,
+            )
+
+            # ------------------------------------------------
+            # 저장 모델 로딩
+            # ------------------------------------------------
+
+            update_progress(
+                0.91,
+                "저장된 로지스틱 회귀 모델 불러오는 중",
+            )
+
+            payload = load_trained_model(
+                exp
+            )
+
+            if (
+                payload["features"]
+                != list(exp["features"])
+            ):
+
+                raise ValueError(
+                    "저장 모델과 현재 입력 특징의 "
+                    "목록 또는 순서가 다릅니다."
+                )
+
+            # ------------------------------------------------
+            # BEP 및 MPI 예측
+            # ------------------------------------------------
+
+            update_progress(
+                0.96,
+                "BEP 및 MPI 계산 중",
+            )
+
+            probabilities = (
+                payload["model"]
+                .predict_proba(
+                    X[
+                        payload["features"]
+                    ]
+                )[:, 1]
+            )
+
+            output = pd.DataFrame({
+                "영화": titles.to_numpy(),
+                "MPI 점수": np.round(
+                    probabilities * 100,
+                    1,
+                ),
+                "BEP 예측": np.where(
+                    probabilities >= 0.5,
+                    "달성",
+                    "미달",
+                ),
+                "미입력 특징 수": (
+                    X.isna()
+                    .sum(axis=1)
+                    .values
+                ),
+            })
+
+            # ------------------------------------------------
+            # 결과 저장
+            # ------------------------------------------------
+
+            st.session_state[
+                "mp4_result"
+            ] = {
+                "exp": exp["key"],
+                "output": output,
+                "X": X,
+                "df": df,
+                "payload": payload,
+                "video": video_summary,
+                "input_type": mode,
+            }
+
+            update_progress(
+                1.0,
+                "분석 완료 · MPI 리포트 생성 완료",
+            )
+
+            st.success(
+                "분석이 완료되었습니다. "
+                "사이드바의 'MPI 흥행 평가'에서 "
+                "상세 결과를 확인하세요."
             )
 
         except Exception as error:
 
             st.error(
-                f"신규 영화 분석 실패: {error}"
+                f"분석 실패: {error}"
             )
+
+    # --------------------------------------------------------
+    # 19-6. 신규 영화 시연 결과 요약
+    # --------------------------------------------------------
+
+    saved = st.session_state.get(
+        "mp4_result"
+    )
+
+    if saved is not None:
+
+        st.markdown(
+            "### 최근 분석 결과"
+        )
+
+        st.dataframe(
+            saved["output"],
+            hide_index=True,
+            width="stretch",
+        )
+
+        download(
+            saved["output"],
+            "mpi_result.csv",
+            "download_new_result",
+        )
+
+        # --------------------------------------------
+        # MP4 영상 특징만 표시
+        # --------------------------------------------
+
+        if saved["video"] is not None:
+
+            st.markdown(
+                "#### MP4 영상에서 추출한 특징"
+            )
+
+            video_table = (
+                pd.DataFrame([
+                    saved["video"]
+                ])
+                .T
+                .rename(
+                    columns={
+                        0: "측정값",
+                    }
+                )
+            )
+
+            st.dataframe(
+                video_table,
+                width="stretch",
+            )
+
+        st.info(
+            "MPI 종합 점수와 영역별 세부 분석은 "
+            "왼쪽 사이드바의 "
+            "'MPI 흥행 평가'에서 확인할 수 있습니다."
+        )
+
+
+# ============================================================
+# 20. MPI 흥행 평가
+# 저장된 분석 결과만 표시
+# ============================================================
+
+elif menu == "MPI 흥행 평가":
+
+    render_header(
+        "MPI 흥행 평가",
+        "신규 영화 분석 결과 및 종합 리포트",
+    )
+
+    saved = st.session_state.get(
+        "mp4_result"
+    )
+
+    # --------------------------------------------------------
+    # 분석한 영화가 없는 경우
+    # --------------------------------------------------------
+
+    if saved is None:
+
+        st.info(
+            "아직 분석한 신규 영화가 없습니다. "
+            "사이드바의 '신규 영화 시연'에서 "
+            "MP4 또는 전처리 데이터 분석을 "
+            "먼저 진행하세요."
+        )
+
+        st.stop()
+
+    # --------------------------------------------------------
+    # 분석에 사용한 실험 확인
+    # --------------------------------------------------------
+
+    exp = EXP.get(
+        saved["exp"]
+    )
+
+    if exp is None:
+
+        st.error(
+            "분석에 사용한 실험 정보를 찾을 수 없습니다. "
+            "신규 영화 시연에서 다시 분석하세요."
+        )
+
+        st.stop()
+
+    st.caption(
+        f"분석 기준: {exp['name']} · "
+        f"입력 방식: {saved['input_type']}"
+    )
+
+    # --------------------------------------------------------
+    # MPI 종합 평가
+    # --------------------------------------------------------
+
+    render_mpi_report(
+        exp=exp,
+        df=saved["df"],
+        X=saved["X"],
+        output=saved["output"],
+        payload=saved["payload"],
+        video_summary=saved["video"],
+    )
+
+    # --------------------------------------------------------
+    # 전체 예측 결과표
+    # --------------------------------------------------------
+
+    st.markdown(
+        "#### 전체 영화 예측 결과"
+    )
+
+    st.dataframe(
+        saved["output"],
+        hide_index=True,
+        width="stretch",
+    )
+
+    download(
+        saved["output"],
+        "mpi_result.csv",
+        "download_mpi_result",
+    )
